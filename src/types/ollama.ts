@@ -30,6 +30,32 @@ export interface DumpProposal {
   analyzedAt: string;
 }
 
+/** Dump 解析のフェーズ */
+export type DumpAnalysisPhase =
+  | 'idle'
+  | 'connecting'
+  | 'fetching'
+  | 'thinking'
+  | 'saving'
+  | 'done'
+  | 'error';
+
+/** Dump 解析のリアルタイム進捗 */
+export interface DumpAnalysisProgress {
+  running: boolean;
+  phase: DumpAnalysisPhase;
+  total: number;
+  currentIndex: number;
+  currentBookmarkId: string | null;
+  currentTitle: string;
+  currentUrl: string;
+  model: string;
+  detail: string;
+  snippetPreview: string;
+  streamText: string;
+  updatedAt: string;
+}
+
 /** 1ステップ元に戻す（Undo）用スナップショット */
 export interface UndoSnapshot {
   createdAt: string;

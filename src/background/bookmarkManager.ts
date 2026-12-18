@@ -6,6 +6,30 @@ import type {
 } from '@/types';
 import { isTrackableUrl, normalizeUrl } from '@/utils/url';
 
+function getFolderType(node: chrome.bookmarks.BookmarkTreeNode): string | undefined {
+  return (node as chrome.bookmarks.BookmarkTreeNode & { folderType?: string }).folderType;
+}
+
+/**
+ * 「ブックマーク バー」フォルダの ID を取得する。
+ */
+export async function getBookmarksBarId(): Promise<string> {
+  const tree = await chrome.bookmarks.getTree();
+  const root = tree[0];
+  if (!root?.children?.length) {
+    throw new Error('ブックマークルートが見つかりません。');
+  }
+  const byType = root.children.find((c) => getFolderType(c) === 'bookmarks-bar');
+  if (byType) return byType.id;
+  const byId = root.children.find((c) => c.id === '1');
+  if (byId) return byId.id;
+  const byTitle = root.children.find((c) => {
+    const t = c.title.toLowerCase();
+    return t === 'ブックマーク バー' || t === 'bookmarks bar';
+  });
+  return (byTitle ?? root.children[0]).id;
+}
+
 /**
  * 「その他のブックマーク」フォルダの ID を取得する。
  */
@@ -15,40 +39,109 @@ export async function getRootOtherBookmarksId(): Promise<string> {
   if (!root?.children?.length) {
     throw new Error('ブックマークルートが見つかりません。');
   }
-  const other = root.children.find((c) => c.id === '2');
-  return (other ?? root.children[root.children.length - 1]).id;
+  const byType = root.children.find((c) => getFolderType(c) === 'other');
+  if (byType) return byType.id;
+  const byId = root.children.find((c) => c.id === '2');
+  if (byId) return byId.id;
+  const byTitle = root.children.find((c) => {
+    const t = c.title.toLowerCase();
+    return t === 'その他のブックマーク' || t === 'other bookmarks';
+  });
+  return (byTitle ?? root.children[1] ?? root.children[0]).id;
 }
+
+const pendingEnsureFolder = new Map<string, Promise<chrome.bookmarks.BookmarkTreeNode>>();
 
 /**
  * 指定親フォルダ配下に同名フォルダがあれば返し、無ければ作成する。
+ * targetIndex が指定された場合は、その位置（先頭=0など）へ配置・移動する。
  */
 export async function ensureFolder(
   parentId: string,
   title: string,
+  targetIndex?: number,
 ): Promise<chrome.bookmarks.BookmarkTreeNode> {
-  const children = await chrome.bookmarks.getChildren(parentId);
-  const existing = children.find((c) => !c.url && c.title === title);
-  if (existing) return existing;
-  return chrome.bookmarks.create({ parentId, title });
+  const key = `${parentId}::${title}`;
+  const inFlight = pendingEnsureFolder.get(key);
+  if (inFlight) return inFlight;
+
+  const task = (async () => {
+    const children = await chrome.bookmarks.getChildren(parentId);
+    const existing = children.find((c) => !c.url && c.title === title);
+    if (existing) {
+      if (targetIndex !== undefined) {
+        const clampedIndex = Math.min(targetIndex, Math.max(0, children.length - 1));
+        if (existing.index !== clampedIndex) {
+          return chrome.bookmarks.move(existing.id, { parentId, index: clampedIndex });
+        }
+      }
+      return existing;
+    }
+
+    if (targetIndex !== undefined) {
+      const clampedIndex = Math.min(targetIndex, children.length);
+      return chrome.bookmarks.create({ parentId, title, index: clampedIndex });
+    }
+    return chrome.bookmarks.create({ parentId, title });
+  })().finally(() => {
+    pendingEnsureFolder.delete(key);
+  });
+
+  pendingEnsureFolder.set(key, task);
+  return task;
 }
 
 /**
- * 「その他のブックマーク > Dump」フォルダを取得・作成する。
+ * 「ブックマーク バー > Dump」フォルダを取得・作成し、先頭（index: 0）に配置する。
  */
 export async function ensureDumpFolder(): Promise<chrome.bookmarks.BookmarkTreeNode> {
-  const otherId = await getRootOtherBookmarksId();
-  return ensureFolder(otherId, 'Dump');
+  const bookmarksBarId = await getBookmarksBarId();
+  return ensureFolder(bookmarksBarId, 'Dump', 0);
 }
 
 /**
- * 「その他のブックマーク > お気に入り > <pcName>」フォルダ階層を取得・作成する。
+ * お気に入り保存先の PC 別フォルダ（デフォルト: ブックマーク バー > お気に入り > <pcName>）を取得・作成する。
  */
 export async function ensurePcFavoritesFolder(
   pcName: string,
+  favoritesFolderId?: string,
 ): Promise<chrome.bookmarks.BookmarkTreeNode> {
-  const otherId = await getRootOtherBookmarksId();
-  const favRoot = await ensureFolder(otherId, 'お気に入り');
-  return ensureFolder(favRoot.id, pcName || 'MainPC');
+  const resolvedPcName = pcName.trim() || 'MainPC';
+  const targetId = favoritesFolderId?.trim();
+
+  const bookmarksBarId = await getBookmarksBarId();
+
+  if (targetId) {
+    try {
+      const nodes = await chrome.bookmarks.get(targetId);
+      const targetFolder = nodes[0];
+      if (targetFolder && !targetFolder.url) {
+        if (targetFolder.parentId === bookmarksBarId && targetFolder.title === 'お気に入り') {
+          await ensureFolder(bookmarksBarId, 'お気に入り', 1);
+        }
+        if (targetFolder.title === resolvedPcName) {
+          return targetFolder;
+        }
+        return ensureFolder(targetFolder.id, resolvedPcName);
+      }
+    } catch {
+      // 指定フォルダが存在しない場合はデフォルトへフォールバック
+    }
+  }
+
+  const favRoot = await ensureFolder(bookmarksBarId, 'お気に入り', 1);
+  return ensureFolder(favRoot.id, resolvedPcName);
+}
+
+/**
+ * 起動時などに必須フォルダ（Dump・お気に入り端末フォルダ）の存在を確認し、無ければ作成する。
+ */
+export async function ensureInitialBookmarkFolders(
+  pcName: string,
+  favoritesFolderId?: string,
+): Promise<void> {
+  await ensureDumpFolder();
+  await ensurePcFavoritesFolder(pcName, favoritesFolderId);
 }
 
 function toDTO(node: chrome.bookmarks.BookmarkTreeNode, parentPath = ''): BookmarkNodeDTO {
@@ -79,6 +172,67 @@ export async function getBookmarkTreeWithPaths(): Promise<BookmarkNodeDTO[]> {
   const root = tree[0];
   if (!root?.children) return [];
   return root.children.map((top) => toDTO(top, ''));
+}
+
+function collectFolderIndex(
+  nodes: BookmarkNodeDTO[],
+  idToPath: Map<string, string>,
+  pathToId: Map<string, string>,
+): void {
+  for (const node of nodes) {
+    if (!node.url) {
+      const path = node.folderPath || node.title;
+      if (path) {
+        idToPath.set(node.id, path);
+        if (!pathToId.has(path)) {
+          pathToId.set(path, node.id);
+        }
+      }
+      if (node.children?.length) {
+        collectFolderIndex(node.children, idToPath, pathToId);
+      }
+    }
+  }
+}
+
+/**
+ * フォルダ ID の配列から、現在のブックマークツリー上のフォルダパスを解決する。
+ */
+export async function resolveFolderPathsByIds(
+  folderIds: string[],
+): Promise<Record<string, string>> {
+  if (folderIds.length === 0) return {};
+  const tree = await getBookmarkTreeWithPaths();
+  const idToPath = new Map<string, string>();
+  const pathToId = new Map<string, string>();
+  collectFolderIndex(tree, idToPath, pathToId);
+
+  const result: Record<string, string> = {};
+  for (const id of folderIds) {
+    const path = idToPath.get(id);
+    if (path) result[id] = path;
+  }
+  return result;
+}
+
+/**
+ * フォルダパスの配列から、現在のブックマークツリー上のフォルダ ID を解決する。
+ */
+export async function resolveFolderIdsByPaths(
+  folderPaths: string[],
+): Promise<Record<string, string>> {
+  if (folderPaths.length === 0) return {};
+  const tree = await getBookmarkTreeWithPaths();
+  const idToPath = new Map<string, string>();
+  const pathToId = new Map<string, string>();
+  collectFolderIndex(tree, idToPath, pathToId);
+
+  const result: Record<string, string> = {};
+  for (const path of folderPaths) {
+    const id = pathToId.get(path);
+    if (id) result[path] = id;
+  }
+  return result;
 }
 
 /**
@@ -117,8 +271,11 @@ export async function addBookmarkWithDedup(
 /**
  * 退避済みセッション一覧（お気に入り > <pcName> 配下のサブフォルダ）を取得する。
  */
-export async function getSavedSessions(pcName: string): Promise<SavedSessionDTO[]> {
-  const pcFolder = await ensurePcFavoritesFolder(pcName);
+export async function getSavedSessions(
+  pcName: string,
+  favoritesFolderId?: string,
+): Promise<SavedSessionDTO[]> {
+  const pcFolder = await ensurePcFavoritesFolder(pcName, favoritesFolderId);
   const subTree = await chrome.bookmarks.getSubTree(pcFolder.id);
   const children = subTree[0]?.children ?? [];
 
@@ -161,6 +318,7 @@ export async function saveWindowSession(
   windowId: number,
   pcName: string,
   closeWindow: boolean,
+  favoritesFolderId?: string,
 ): Promise<SaveSessionResult> {
   const tabs = await chrome.tabs.query({ windowId });
   const trackableTabs = tabs.filter((t) => isTrackableUrl(t.url));
@@ -168,7 +326,7 @@ export async function saveWindowSession(
     throw new Error('退避対象のタブがありません。');
   }
 
-  const pcFolder = await ensurePcFavoritesFolder(pcName);
+  const pcFolder = await ensurePcFavoritesFolder(pcName, favoritesFolderId);
   const title = formatSessionTitle(trackableTabs.length);
   const sessionFolder = await chrome.bookmarks.create({
     parentId: pcFolder.id,

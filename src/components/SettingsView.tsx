@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Cloud,
@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type {
   BackupFileDTO,
+  BookmarkNodeDTO,
   DriveSyncState,
   NotchConfig,
   OllamaConfig,
@@ -27,6 +28,7 @@ import type {
 
 interface SettingsViewProps {
   config: TabbyConfig;
+  bookmarkTree: BookmarkNodeDTO[];
   driveState: DriveSyncState;
   ollamaState: OllamaRuntimeState;
   onChangeTheme: (theme: ThemeMode) => void;
@@ -52,8 +54,27 @@ const THEME_OPTIONS: { value: ThemeMode; label: string; icon: React.ReactNode }[
   { value: 'dark', label: 'ダーク', icon: <Moon className="h-3.5 w-3.5" /> },
 ];
 
+function collectFolderOptions(
+  nodes: BookmarkNodeDTO[],
+  acc: { id: string; label: string }[] = [],
+): { id: string; label: string }[] {
+  for (const node of nodes) {
+    if (!node.url) {
+      acc.push({
+        id: node.id,
+        label: node.folderPath || node.title || '(無題フォルダ)',
+      });
+      if (node.children?.length) {
+        collectFolderOptions(node.children, acc);
+      }
+    }
+  }
+  return acc;
+}
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   config,
+  bookmarkTree,
   driveState,
   ollamaState,
   onChangeTheme,
@@ -73,6 +94,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onBack,
 }) => {
   const { notch, theme, tabAutoClose, ollama, prompts } = config;
+  const folderOptions = useMemo(() => collectFolderOptions(bookmarkTree), [bookmarkTree]);
+  const hasSelectedFavoriteFolder =
+    !config.favoritesFolderId ||
+    folderOptions.some((folder) => folder.id === config.favoritesFolderId);
+  const selectedFavoriteFolderId = hasSelectedFavoriteFolder ? config.favoritesFolderId : '';
   const [newDomain, setNewDomain] = useState('');
   const [clientIdInput, setClientIdInput] = useState(driveState.oauthClientId);
   const [driveBusy, setDriveBusy] = useState(false);
@@ -276,6 +302,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="w-full rounded-lg border border-[#00C7BE]/18 bg-white px-2.5 py-1.5 text-xs text-[#0C1A19] outline-none focus:border-[#00C7BE] dark:border-[#63E6E2]/25 dark:bg-[#101C1C] dark:text-[#F0FDFC]"
             />
           </div>
+          <div className="space-y-1 pt-1">
+            <label className="block text-xs text-[#2D4A48] dark:text-[#B0D6D3]">
+              お気に入りフォルダ
+            </label>
+            <select
+              value={selectedFavoriteFolderId}
+              onChange={(e) => onUpdateConfig({ favoritesFolderId: e.target.value })}
+              className="w-full rounded-lg border border-[#00C7BE]/18 bg-white px-2.5 py-1.5 text-xs text-[#0C1A19] outline-none focus:border-[#00C7BE] dark:border-[#63E6E2]/25 dark:bg-[#101C1C] dark:text-[#F0FDFC]"
+            >
+              <option value="">デフォルト（ブックマーク バー / お気に入り）</option>
+              {folderOptions.map((folder) => (
+                <option key={folder.id} value={folder.id}>
+                  {folder.label}
+                </option>
+              ))}
+            </select>
+            <p className="text-[11px] text-[#2D4A48]/80 dark:text-[#B0D6D3]/80">
+              選択したフォルダ配下に「{config.pcName.trim() || 'MainPC'}」フォルダを作成して保存します。
+            </p>
+            {!hasSelectedFavoriteFolder && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                設定済みのフォルダが見つからないためデフォルトを使用します。
+              </p>
+            )}
+          </div>
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[#00C7BE]/18 bg-white/70 px-3 py-2.5 dark:border-[#63E6E2]/18 dark:bg-[#101C1C]">
+            <div className="space-y-0.5">
+              <span className="block text-xs text-[#18302E] dark:text-[#D5F5F3]">
+                この端末（{config.pcName.trim() || 'MainPC'}）で全BMチェックを許可
+              </span>
+              <span className="block text-[11px] text-[#2D4A48]/80 dark:text-[#B0D6D3]/80">
+                オフにすると、この端末では「全BMをチェック」を実行できなくなります。
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={config.allowFullBookmarkCheck}
+              onChange={(e) => onUpdateConfig({ allowFullBookmarkCheck: e.target.checked })}
+              className="h-4 w-4 shrink-0 rounded accent-[#00C7BE] dark:accent-[#63E6E2]"
+            />
+          </label>
           <div className="space-y-1 pt-1">
             <div className="flex items-center justify-between text-xs">
               <span className="text-[#2D4A48] dark:text-[#B0D6D3]">未読（積読）リマインド日数</span>
@@ -506,6 +573,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           {/* 5世代スナップショット */}
+          {driveState.connected && (
+            <div className="text-[11px] text-[#2D4A48]/80 dark:text-[#B0D6D3]/80">
+              設定保存先: <span className="font-mono">Tabby/configs/config_{(config.pcName.trim().replace(/[\\/:*?"<>|]/g, '_') || 'MainPC')}.json</span>
+            </div>
+          )}
           {driveState.connected && (
             <div className="space-y-2 rounded-lg border border-[#00C7BE]/18 bg-white/70/70 p-2.5 dark:border-[#63E6E2]/18 dark:bg-[#101C1C]/70">
               <div className="flex items-center justify-between">

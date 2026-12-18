@@ -1,4 +1,4 @@
-import { getMetadata, saveMetadata } from '@/services/storage';
+import { getConfig, getMetadata, saveMetadata } from '@/services/storage';
 import type { HealthCheckIssue } from '@/types';
 import { isTrackableUrl, normalizeUrl } from '@/utils/url';
 import { ensureDumpFolder } from './bookmarkManager';
@@ -11,13 +11,17 @@ interface CheckTarget {
 
 function collectAllUrls(
   nodes: chrome.bookmarks.BookmarkTreeNode[],
+  excludedIds: Set<string>,
   acc: CheckTarget[] = [],
 ): CheckTarget[] {
   for (const node of nodes) {
+    if (!node.url && excludedIds.has(node.id)) {
+      continue;
+    }
     if (node.url && isTrackableUrl(node.url)) {
       acc.push({ id: node.id, title: node.title || node.url, url: node.url });
     } else if (node.children) {
-      collectAllUrls(node.children, acc);
+      collectAllUrls(node.children, excludedIds, acc);
     }
   }
   return acc;
@@ -65,7 +69,10 @@ async function checkSingleUrl(
 /**
  * 指定範囲（Dump 内または全ブックマーク）の URL ヘルスチェックを実行する。
  */
-export async function runHealthCheck(scope: 'dump' | 'all'): Promise<HealthCheckIssue[]> {
+export async function runHealthCheck(
+  scope: 'dump' | 'all',
+  excludedFolderIds?: string[],
+): Promise<HealthCheckIssue[]> {
   let targets: CheckTarget[] = [];
 
   if (scope === 'dump') {
@@ -77,8 +84,16 @@ export async function runHealthCheck(scope: 'dump' | 'all'): Promise<HealthCheck
       )
       .map((c) => ({ id: c.id, title: c.title || c.url, url: c.url }));
   } else {
+    const config = await getConfig();
+    if (!config.allowFullBookmarkCheck) {
+      throw new Error(
+        `この端末（${config.pcName.trim() || 'MainPC'}）では全BMチェックが許可されていません。設定画面から有効にしてください。`,
+      );
+    }
+    const excluded = excludedFolderIds ?? config.healthCheckExcludedFolderIds;
+    const excludedSet = new Set(excluded);
     const tree = await chrome.bookmarks.getTree();
-    targets = collectAllUrls(tree).slice(0, 80);
+    targets = collectAllUrls(tree, excludedSet).slice(0, 80);
   }
 
   const metadata = await getMetadata();

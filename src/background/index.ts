@@ -10,6 +10,7 @@ import type { TabbyMessage, TabbyResponse } from '@/types';
 import {
   addBookmarkWithDedup,
   ensureDumpFolder,
+  ensureInitialBookmarkFolders,
   ensurePcFavoritesFolder,
   getBookmarkTreeWithPaths,
   getSavedSessions,
@@ -59,6 +60,15 @@ import {
 
 const AUTOCLOSE_ALARM = 'tabby-autoclose-check';
 const DAILY_BACKUP_ALARM = 'tabby-daily-backup';
+
+async function initRequiredFolders(): Promise<void> {
+  try {
+    const { pcName, favoritesFolderId } = await getConfig();
+    await ensureInitialBookmarkFolders(pcName, favoritesFolderId);
+  } catch (error) {
+    console.warn('[Tabby] 初期ブックマークフォルダの確認・作成に失敗:', error);
+  }
+}
 
 /**
  * 拡張機能のインストール・更新直後に、既に開いている通常タブへ Content Script を注入する。
@@ -134,8 +144,8 @@ async function handleMessage(
       return addBookmarkWithDedup(dumpFolder.id, message.title, message.url);
     }
     case 'BOOKMARKS_SEND_TO_FAVORITES': {
-      const { pcName } = await getConfig();
-      const favFolder = await ensurePcFavoritesFolder(pcName);
+      const { pcName, favoritesFolderId } = await getConfig();
+      const favFolder = await ensurePcFavoritesFolder(pcName, favoritesFolderId);
       return addBookmarkWithDedup(favFolder.id, message.title, message.url);
     }
     case 'TABS_GET_WINDOWS':
@@ -152,12 +162,12 @@ async function handleMessage(
       bumpTabsRevision();
       return undefined;
     case 'TABS_SAVE_WINDOW_SESSION': {
-      const { pcName } = await getConfig();
-      return saveWindowSession(message.windowId, pcName, message.closeWindow);
+      const { pcName, favoritesFolderId } = await getConfig();
+      return saveWindowSession(message.windowId, pcName, message.closeWindow, favoritesFolderId);
     }
     case 'TABS_GET_SAVED_SESSIONS': {
-      const { pcName } = await getConfig();
-      return getSavedSessions(pcName);
+      const { pcName, favoritesFolderId } = await getConfig();
+      return getSavedSessions(pcName, favoritesFolderId);
     }
     case 'TABS_RESTORE_SESSION':
       await restoreSession(message.sessionFolderId);
@@ -204,7 +214,7 @@ async function handleMessage(
       await undoLastMove();
       return undefined;
     case 'HEALTH_CHECK_SCOPE':
-      return runHealthCheck(message.scope);
+      return runHealthCheck(message.scope, message.excludedFolderIds);
     case 'BOOKMARKS_UPDATE_URL':
       await chrome.bookmarks.update(message.id, { url: message.url });
       await updateBookmarkMeta(message.url, { healthStatus: 'ok', redirectUrl: null });
@@ -224,6 +234,7 @@ async function handleMessage(
 
 chrome.runtime.onInstalled.addListener(() => {
   void enableSidePanelOnActionClick();
+  void initRequiredFolders();
   void initTabTracking();
   void setupContextMenus();
   void injectContentScriptToOpenTabs();
@@ -233,6 +244,7 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onStartup.addListener(() => {
   void enableSidePanelOnActionClick();
+  void initRequiredFolders();
   void initTabTracking();
   void setupContextMenus();
   void clearAllOverlayStates();
@@ -315,6 +327,13 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
   const configChange = changes[STORAGE_KEYS.CONFIG];
   if (configChange?.newValue?.pcName !== configChange?.oldValue?.pcName) {
     void setupContextMenus(configChange.newValue?.pcName);
+    void initRequiredFolders();
+    bumpTabsRevision();
+  } else if (
+    configChange?.newValue?.favoritesFolderId !== configChange?.oldValue?.favoritesFolderId
+  ) {
+    void initRequiredFolders();
+    bumpTabsRevision();
   }
   if ((changes[STORAGE_KEYS.CONFIG] || changes[STORAGE_KEYS.METADATA]) && !isSyncSuppressed()) {
     scheduleDebouncedSync();

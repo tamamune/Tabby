@@ -53,8 +53,8 @@ export async function handleContextMenuClick(
     const dumpFolder = await ensureDumpFolder();
     await addBookmarkWithDedup(dumpFolder.id, title, targetUrl!);
   } else if (info.menuItemId === MENU_SEND_FAVORITES) {
-    const { pcName } = await getConfig();
-    const favFolder = await ensurePcFavoritesFolder(pcName);
+    const { pcName, favoritesFolderId } = await getConfig();
+    const favFolder = await ensurePcFavoritesFolder(pcName, favoritesFolderId);
     await addBookmarkWithDedup(favFolder.id, title, targetUrl!);
   }
 }

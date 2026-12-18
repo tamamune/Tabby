@@ -127,8 +127,12 @@ export const discardDumpProposal = (bookmarkId: string) =>
 export const undoLastDumpMove = () =>
   sendTabbyMessage<void>({ type: 'DUMP_UNDO_LAST_MOVE' });
 
-export const runHealthCheck = (scope: 'dump' | 'all') =>
-  sendTabbyMessage<HealthCheckIssue[]>({ type: 'HEALTH_CHECK_SCOPE', scope });
+export const runHealthCheck = (scope: 'dump' | 'all', excludedFolderIds?: string[]) =>
+  sendTabbyMessage<HealthCheckIssue[]>({
+    type: 'HEALTH_CHECK_SCOPE',
+    scope,
+    excludedFolderIds,
+  });
 
 export const updateBookmarkUrl = (id: string, url: string) =>
   sendTabbyMessage<void>({ type: 'BOOKMARKS_UPDATE_URL', id, url });

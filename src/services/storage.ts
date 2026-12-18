@@ -3,6 +3,7 @@ import {
   type BookmarkMetadata,
   type DailyHistoryStore,
   type DriveSyncState,
+  type DumpAnalysisProgress,
   type DumpProposal,
   type DumpQueueItem,
   type MainTabId,
@@ -27,6 +28,7 @@ export const STORAGE_KEYS = {
   OLLAMA_STATE: 'tabby_ollama_state',
   OLLAMA_QUEUE: 'tabby_ollama_queue',
   DUMP_PROPOSALS: 'tabby_dump_proposals',
+  DUMP_ANALYSIS_PROGRESS: 'tabby_dump_analysis_progress',
   UNDO_SNAPSHOT: 'tabby_undo_snapshot',
   DAILY_HISTORY: 'tabby_daily_history',
   LOCAL_SUMMARIES: 'tabby_local_summaries',
@@ -54,6 +56,12 @@ export function mergeConfig(raw?: Partial<TabbyConfig> | null): TabbyConfig {
   return {
     ...DEFAULT_TABBY_CONFIG,
     ...raw,
+    healthCheckExcludedFolderIds: Array.isArray(raw.healthCheckExcludedFolderIds)
+      ? raw.healthCheckExcludedFolderIds
+      : [...DEFAULT_TABBY_CONFIG.healthCheckExcludedFolderIds],
+    healthCheckExcludedFolderPaths: Array.isArray(raw.healthCheckExcludedFolderPaths)
+      ? raw.healthCheckExcludedFolderPaths
+      : [...DEFAULT_TABBY_CONFIG.healthCheckExcludedFolderPaths],
     notch: {
       ...DEFAULT_TABBY_CONFIG.notch,
       ...(raw.notch ?? {}),
@@ -61,6 +69,9 @@ export function mergeConfig(raw?: Partial<TabbyConfig> | null): TabbyConfig {
     tabAutoClose: {
       ...DEFAULT_TABBY_CONFIG.tabAutoClose,
       ...(raw.tabAutoClose ?? {}),
+      whitelistDomains: Array.isArray(raw.tabAutoClose?.whitelistDomains)
+        ? raw.tabAutoClose.whitelistDomains
+        : [...DEFAULT_TABBY_CONFIG.tabAutoClose.whitelistDomains],
     },
     ollama: {
       ...DEFAULT_TABBY_CONFIG.ollama,
@@ -442,6 +453,54 @@ export function onDumpProposalsChanged(
   const handle = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
     if (area !== 'local' || !changes[STORAGE_KEYS.DUMP_PROPOSALS]) return;
     listener((changes[STORAGE_KEYS.DUMP_PROPOSALS].newValue as DumpProposal[] | undefined) ?? []);
+  };
+  chrome.storage.onChanged.addListener(handle);
+  return () => chrome.storage.onChanged.removeListener(handle);
+}
+
+export const DEFAULT_DUMP_ANALYSIS_PROGRESS: DumpAnalysisProgress = {
+  running: false,
+  phase: 'idle',
+  total: 0,
+  currentIndex: 0,
+  currentBookmarkId: null,
+  currentTitle: '',
+  currentUrl: '',
+  model: '',
+  detail: '',
+  snippetPreview: '',
+  streamText: '',
+  updatedAt: '',
+};
+
+export async function getDumpAnalysisProgress(): Promise<DumpAnalysisProgress> {
+  if (!hasChromeStorage()) return { ...DEFAULT_DUMP_ANALYSIS_PROGRESS };
+  const res = await chrome.storage.local.get(STORAGE_KEYS.DUMP_ANALYSIS_PROGRESS);
+  const raw = res[STORAGE_KEYS.DUMP_ANALYSIS_PROGRESS] as Partial<DumpAnalysisProgress> | undefined;
+  return { ...DEFAULT_DUMP_ANALYSIS_PROGRESS, ...(raw ?? {}) };
+}
+
+export async function saveDumpAnalysisProgress(progress: DumpAnalysisProgress): Promise<void> {
+  if (hasChromeStorage()) {
+    await chrome.storage.local.set({
+      [STORAGE_KEYS.DUMP_ANALYSIS_PROGRESS]: {
+        ...progress,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+  }
+}
+
+export function onDumpAnalysisProgressChanged(
+  listener: (progress: DumpAnalysisProgress) => void,
+): () => void {
+  if (!hasChromeStorage() || !chrome.storage.onChanged) return () => {};
+  const handle = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+    if (area !== 'local' || !changes[STORAGE_KEYS.DUMP_ANALYSIS_PROGRESS]) return;
+    const raw = changes[STORAGE_KEYS.DUMP_ANALYSIS_PROGRESS].newValue as
+      | Partial<DumpAnalysisProgress>
+      | undefined;
+    listener({ ...DEFAULT_DUMP_ANALYSIS_PROGRESS, ...(raw ?? {}) });
   };
   chrome.storage.onChanged.addListener(handle);
   return () => chrome.storage.onChanged.removeListener(handle);

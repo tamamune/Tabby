@@ -30,6 +30,8 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = ({
     includeTabAutoClose: true,
     includeOllama: true,
     includePrompts: true,
+    includeBasic: true,
+    includeHealthCheck: true,
   });
 
   useEffect(() => {
@@ -186,6 +188,8 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = ({
                         ['includeTabAutoClose', 'タブ自動クローズ'],
                         ['includeOllama', 'Ollama設定'],
                         ['includePrompts', 'プロンプト'],
+                        ['includeBasic', '基本設定（お気に入り等）'],
+                        ['includeHealthCheck', '全BMチェック設定'],
                       ] as const
                     ).map(([key, label]) => (
                       <label key={key} className="flex items-center gap-1.5">

@@ -3,8 +3,11 @@ import {
   AlertTriangle,
   Archive,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   ExternalLink,
+  FolderTree,
   HeartPulse,
   RefreshCw,
   RotateCcw,
@@ -16,6 +19,8 @@ import type { FlatBookmarkItem } from '@/hooks/useBookmarks';
 import type {
   BookmarkNodeDTO,
   DuplicateGroup,
+  DumpAnalysisPhase,
+  DumpAnalysisProgress,
   DumpProposal,
   HealthCheckIssue,
   OllamaRuntimeState,
@@ -31,12 +36,17 @@ interface DumpViewProps {
   ollamaState: OllamaRuntimeState;
   proposals: DumpProposal[];
   undoSnapshot: UndoSnapshot | null;
+  analysisProgress: DumpAnalysisProgress;
+  pcName: string;
+  allowFullBookmarkCheck: boolean;
+  excludedFolderIds: string[];
+  onChangeExcludedFolderIds: (ids: string[]) => void;
   onAnalyzeAll: () => Promise<{ queued: boolean; analyzedCount: number }>;
   onAnalyzeOne: (bookmarkId: string) => Promise<{ queued: boolean; analyzedCount: number }>;
   onApproveProposals: (proposals: DumpProposal[]) => Promise<void>;
   onDiscardProposal: (bookmarkId: string) => Promise<void>;
   onUndoLastMove: () => Promise<void>;
-  onRunHealthCheck: (scope: 'dump' | 'all') => Promise<HealthCheckIssue[]>;
+  onRunHealthCheck: (scope: 'dump' | 'all', excludedFolderIds?: string[]) => Promise<HealthCheckIssue[]>;
   onUpdateBookmarkUrl: (id: string, url: string) => Promise<void>;
   onRemoveBookmark: (id: string, isFolder: boolean) => Promise<void>;
 }
@@ -54,12 +64,57 @@ function findDumpItems(nodes: BookmarkNodeDTO[]): BookmarkNodeDTO[] {
   return [];
 }
 
+function countBookmarksInNode(node: BookmarkNodeDTO): number {
+  if (node.url) return 1;
+  return (node.children ?? []).reduce((sum, child) => sum + countBookmarksInNode(child), 0);
+}
+
+function collectIncludedBookmarks(
+  nodes: BookmarkNodeDTO[],
+  excludedIds: Set<string>,
+  acc: { node: BookmarkNodeDTO; folderPath: string }[] = [],
+): { node: BookmarkNodeDTO; folderPath: string }[] {
+  for (const node of nodes) {
+    if (!node.url && excludedIds.has(node.id)) continue;
+    if (node.url) {
+      acc.push({ node, folderPath: node.folderPath || 'ルート' });
+    } else if (node.children) {
+      collectIncludedBookmarks(node.children, excludedIds, acc);
+    }
+  }
+  return acc;
+}
+
+function buildFolderMaps(nodes: BookmarkNodeDTO[]) {
+  const parentMap = new Map<string, string | null>();
+  const childrenFolderMap = new Map<string, string[]>();
+
+  const walk = (list: BookmarkNodeDTO[], parentId: string | null) => {
+    for (const node of list) {
+      if (node.url) continue;
+      parentMap.set(node.id, parentId);
+      const childFolders = (node.children ?? []).filter((c) => !c.url).map((c) => c.id);
+      childrenFolderMap.set(node.id, childFolders);
+      if (node.children?.length) {
+        walk(node.children, node.id);
+      }
+    }
+  };
+  walk(nodes, null);
+  return { parentMap, childrenFolderMap };
+}
+
 export const DumpView: React.FC<DumpViewProps> = ({
   tree,
   flatBookmarks,
   ollamaState,
   proposals,
   undoSnapshot,
+  analysisProgress,
+  pcName,
+  allowFullBookmarkCheck,
+  excludedFolderIds,
+  onChangeExcludedFolderIds,
   onAnalyzeAll,
   onAnalyzeOne,
   onApproveProposals,
@@ -75,6 +130,70 @@ export const DumpView: React.FC<DumpViewProps> = ({
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [editedProposals, setEditedProposals] = useState<Record<string, Partial<DumpProposal>>>({});
   const [issues, setIssues] = useState<HealthCheckIssue[]>([]);
+  const [isFolderPickerOpen, setIsFolderPickerOpen] = useState(false);
+  const [expandedFolderIds, setExpandedFolderIds] = useState<Record<string, boolean>>({});
+
+  const excludedSet = useMemo(() => new Set(excludedFolderIds), [excludedFolderIds]);
+  const { parentMap, childrenFolderMap } = useMemo(() => buildFolderMaps(tree), [tree]);
+
+  const isFolderIncluded = (folderId: string): boolean => {
+    let cur: string | null | undefined = folderId;
+    while (cur) {
+      if (excludedSet.has(cur)) return false;
+      cur = parentMap.get(cur) ?? null;
+    }
+    return true;
+  };
+
+  const toggleFolderIncluded = (folderId: string) => {
+    const next = new Set(excludedSet);
+
+    const removeDescendants = (id: string) => {
+      for (const childId of childrenFolderMap.get(id) ?? []) {
+        next.delete(childId);
+        removeDescendants(childId);
+      }
+    };
+
+    if (isFolderIncluded(folderId)) {
+      next.add(folderId);
+      removeDescendants(folderId);
+    } else {
+      next.delete(folderId);
+      removeDescendants(folderId);
+
+      // 祖先が除外されている場合は、最も上の除外祖先から対象までの経路を展開して兄弟を除外する
+      const chain: string[] = [];
+      let cur: string | null | undefined = folderId;
+      while (cur) {
+        chain.unshift(cur);
+        cur = parentMap.get(cur) ?? null;
+      }
+
+      const firstExcludedIdx = chain.findIndex((id) => next.has(id));
+      if (firstExcludedIdx !== -1) {
+        for (let i = firstExcludedIdx; i < chain.length - 1; i++) {
+          const ancestorId = chain[i];
+          const nextOnPath = chain[i + 1];
+          next.delete(ancestorId);
+          for (const siblingId of childrenFolderMap.get(ancestorId) ?? []) {
+            if (siblingId !== nextOnPath) {
+              next.add(siblingId);
+            }
+          }
+        }
+      }
+    }
+
+    onChangeExcludedFolderIds(Array.from(next));
+  };
+
+  const includedBookmarks = useMemo(
+    () => collectIncludedBookmarks(tree, excludedSet),
+    [tree, excludedSet],
+  );
+  const totalBookmarkCount = flatBookmarks.length;
+  const includedBookmarkCount = includedBookmarks.length;
 
   const dumpItems = useMemo(() => findDumpItems(tree), [tree]);
   const proposalIds = useMemo(() => new Set(proposals.map((p) => p.bookmarkId)), [proposals]);
@@ -85,7 +204,7 @@ export const DumpView: React.FC<DumpViewProps> = ({
 
   const duplicateGroups = useMemo<DuplicateGroup[]>(() => {
     const map = new Map<string, DuplicateGroup['items']>();
-    for (const item of flatBookmarks) {
+    for (const item of includedBookmarks) {
       if (!item.node.url) continue;
       const norm = normalizeUrl(item.node.url);
       if (!norm) continue;
@@ -94,19 +213,48 @@ export const DumpView: React.FC<DumpViewProps> = ({
         bookmarkId: item.node.id,
         title: item.node.title || item.node.url,
         url: item.node.url,
-        folderPath: item.folderPath || 'ルート',
+        folderPath: item.folderPath,
       });
       map.set(norm, list);
     }
     return Array.from(map.entries())
       .filter(([, items]) => items.length > 1)
       .map(([normalizedUrl, items]) => ({ normalizedUrl, items }));
-  }, [flatBookmarks]);
+  }, [includedBookmarks]);
 
   const getMergedProposal = (p: DumpProposal): DumpProposal => ({
     ...p,
     ...(editedProposals[p.bookmarkId] ?? {}),
   });
+
+  const isAnalyzing = busy || analysisProgress.running;
+
+  const phaseLabelMap: Record<DumpAnalysisPhase, string> = {
+    idle: '待機中',
+    connecting: '接続確認中',
+    fetching: 'ページ取得中',
+    thinking: 'AI推論中',
+    saving: '保存中',
+    done: '完了',
+    error: 'エラー',
+  };
+
+  const handleAnalyzeOne = async (bookmarkId: string) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const res = await onAnalyzeOne(bookmarkId);
+      if (res.queued) {
+        setMessage('Ollama 未接続のため待機キューへ追加しました。接続復旧時に自動再開します。');
+      } else {
+        setMessage(`${res.analyzedCount} 件を解析しました。`);
+      }
+    } catch (err) {
+      setMessage(err instanceof Error ? err.message : '解析に失敗しました');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleAnalyzeAll = async () => {
     setBusy(true);
@@ -186,12 +334,12 @@ export const DumpView: React.FC<DumpViewProps> = ({
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                disabled={busy || dumpItems.length === 0}
+                disabled={isAnalyzing || dumpItems.length === 0}
                 onClick={() => void handleAnalyzeAll()}
                 className="flex items-center gap-1 rounded-lg bg-[#00C7BE] dark:bg-[#63E6E2] dark:text-black px-2.5 py-1.5 text-xs font-medium text-white hover:bg-[#009992] dark:hover:bg-[#4fd9d4] disabled:opacity-50"
               >
-                <Sparkles className={`h-3.5 w-3.5 ${busy ? 'animate-pulse' : ''}`} />
-                <span>{busy ? '解析中...' : `Dumpを一括解析 (${dumpItems.length})`}</span>
+                <Sparkles className={`h-3.5 w-3.5 ${isAnalyzing ? 'animate-pulse' : ''}`} />
+                <span>{isAnalyzing ? '解析中...' : `Dumpを一括解析 (${dumpItems.length})`}</span>
               </button>
 
               {undoSnapshot && (
@@ -214,6 +362,86 @@ export const DumpView: React.FC<DumpViewProps> = ({
                 </button>
               )}
             </div>
+
+            {analysisProgress.running && (
+              <div className="space-y-2 rounded-xl border border-[#00C7BE]/35 bg-[#00C7BE]/8 p-3 dark:border-[#63E6E2]/35 dark:bg-[#63E6E2]/10">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[#008F88] dark:text-[#63E6E2]">
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    <span>
+                      解析中 ({analysisProgress.currentIndex}/{Math.max(1, analysisProgress.total)})
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {analysisProgress.model && (
+                      <span className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-[#2D4A48] dark:bg-[#101C1C] dark:text-[#B0D6D3]">
+                        {analysisProgress.model}
+                      </span>
+                    )}
+                    <span className="rounded-full bg-[#00C7BE]/20 px-2 py-0.5 text-[10px] font-medium text-[#007D77] dark:bg-[#63E6E2]/20 dark:text-[#63E6E2]">
+                      {phaseLabelMap[analysisProgress.phase]}
+                    </span>
+                  </div>
+                </div>
+
+                {analysisProgress.total > 0 && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-[#00C7BE] transition-all duration-300 dark:bg-[#63E6E2]"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            (analysisProgress.currentIndex / analysisProgress.total) * 100,
+                          ),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                )}
+
+                {analysisProgress.currentTitle && (
+                  <div className="space-y-0.5">
+                    <div className="truncate text-xs font-medium text-[#0C1A19] dark:text-[#F0FDFC]">
+                      {analysisProgress.currentTitle}
+                    </div>
+                    {analysisProgress.currentUrl && (
+                      <div className="truncate text-[10px] text-slate-400">
+                        {analysisProgress.currentUrl}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {analysisProgress.detail && (
+                  <div className="text-[11px] text-[#2D4A48] dark:text-[#B0D6D3]">
+                    {analysisProgress.detail}
+                  </div>
+                )}
+
+                {analysisProgress.snippetPreview && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      取得したページ情報
+                    </div>
+                    <div className="tabby-scroll max-h-14 overflow-y-auto rounded bg-white/70 p-1.5 text-[10px] text-[#2D4A48] dark:bg-[#101C1C]/80 dark:text-[#B0D6D3]">
+                      {analysisProgress.snippetPreview}
+                    </div>
+                  </div>
+                )}
+
+                {analysisProgress.streamText && (
+                  <div className="space-y-1">
+                    <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      AI 出力（リアルタイム）
+                    </div>
+                    <pre className="tabby-scroll max-h-32 overflow-y-auto whitespace-pre-wrap break-all rounded bg-black/5 p-2 font-mono text-[10px] text-[#0C1A19] dark:bg-black/30 dark:text-[#D5F5F3]">
+                      {analysisProgress.streamText}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )}
 
             {ollamaState.queueCount > 0 && (
               <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-200">
@@ -346,24 +574,33 @@ export const DumpView: React.FC<DumpViewProps> = ({
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 rounded-xl border border-[#00C7BE]/18 bg-white dark:divide-slate-800 dark:border-[#63E6E2]/18 dark:bg-[#101C1C]/70">
-                  {unanalyzedItems.map((item) => (
-                    <div key={item.id} className="flex items-center justify-between gap-2 px-3 py-2">
-                      <div className="min-w-0">
-                        <div className="truncate text-xs text-[#0C1A19] dark:text-[#F0FDFC]">
-                          {item.title || item.url}
-                        </div>
-                        <div className="truncate text-[10px] text-slate-400">{item.url}</div>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void onAnalyzeOne(item.id)}
-                        className="shrink-0 rounded-md border border-[#00C7BE]/18 px-2 py-1 text-[11px] font-medium text-[#008F88] hover:bg-[#00C7BE]/12 dark:border-[#63E6E2]/25 dark:text-[#63E6E2] dark:hover:bg-indigo-950/50"
+                  {unanalyzedItems.map((item) => {
+                    const isItemAnalyzing =
+                      analysisProgress.running && analysisProgress.currentBookmarkId === item.id;
+                    return (
+                      <div
+                        key={item.id}
+                        className={`flex items-center justify-between gap-2 px-3 py-2 ${
+                          isItemAnalyzing ? 'bg-[#00C7BE]/10 dark:bg-[#63E6E2]/10' : ''
+                        }`}
                       >
-                        解析
-                      </button>
-                    </div>
-                  ))}
+                        <div className="min-w-0">
+                          <div className="truncate text-xs text-[#0C1A19] dark:text-[#F0FDFC]">
+                            {item.title || item.url}
+                          </div>
+                          <div className="truncate text-[10px] text-slate-400">{item.url}</div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isAnalyzing}
+                          onClick={() => void handleAnalyzeOne(item.id)}
+                          className="shrink-0 rounded-md border border-[#00C7BE]/18 px-2 py-1 text-[11px] font-medium text-[#008F88] hover:bg-[#00C7BE]/12 disabled:opacity-50 dark:border-[#63E6E2]/25 dark:text-[#63E6E2] dark:hover:bg-indigo-950/50"
+                        >
+                          {isItemAnalyzing ? '解析中...' : '解析'}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -371,7 +608,7 @@ export const DumpView: React.FC<DumpViewProps> = ({
         ) : (
           /* URLヘルス＆重複チェック */
           <div className="space-y-4">
-            <div className="flex gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 disabled={busy}
@@ -392,23 +629,147 @@ export const DumpView: React.FC<DumpViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || includedBookmarkCount === 0 || !allowFullBookmarkCheck}
+                title={
+                  !allowFullBookmarkCheck
+                    ? 'この端末では全BMチェックが無効です（設定画面から変更可能）'
+                    : undefined
+                }
                 onClick={async () => {
                   setBusy(true);
                   try {
-                    const res = await onRunHealthCheck('all');
+                    const res = await onRunHealthCheck('all', excludedFolderIds);
                     setIssues(res);
-                    setMessage(`全ブックマークをチェックしました（異常: ${res.length}件）`);
+                    setMessage(
+                      `対象ブックマーク（${includedBookmarkCount}件）をチェックしました（異常: ${res.length}件）`,
+                    );
+                  } catch (err) {
+                    setMessage(err instanceof Error ? err.message : '全BMチェックに失敗しました');
                   } finally {
                     setBusy(false);
                   }
                 }}
-                className="flex items-center gap-1 rounded-lg border border-[#00C7BE]/18 bg-white px-2.5 py-1.5 text-xs font-medium text-[#18302E] hover:bg-slate-100 dark:border-[#63E6E2]/25 dark:bg-[#162626] dark:text-[#D5F5F3]"
+                className="flex items-center gap-1 rounded-lg border border-[#00C7BE]/18 bg-white px-2.5 py-1.5 text-xs font-medium text-[#18302E] hover:bg-slate-100 disabled:opacity-50 dark:border-[#63E6E2]/25 dark:bg-[#162626] dark:text-[#D5F5F3]"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
                 <span>全BMをチェック</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setIsFolderPickerOpen((prev) => !prev)}
+                className={`flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                  isFolderPickerOpen || excludedFolderIds.length > 0
+                    ? 'border-[#00C7BE] bg-[#00C7BE]/10 text-[#008F88] dark:border-[#63E6E2] dark:bg-[#63E6E2]/15 dark:text-[#63E6E2]'
+                    : 'border-[#00C7BE]/18 bg-white text-[#2D4A48] hover:bg-slate-100 dark:border-[#63E6E2]/25 dark:bg-[#162626] dark:text-[#B0D6D3]'
+                }`}
+              >
+                <FolderTree className="h-3.5 w-3.5" />
+                <span>対象フォルダ</span>
+                {excludedFolderIds.length > 0 && (
+                  <span className="rounded-full bg-[#00C7BE]/20 px-1.5 py-0.2 text-[10px] dark:bg-[#63E6E2]/20">
+                    {includedBookmarkCount}/{totalBookmarkCount}
+                  </span>
+                )}
+              </button>
             </div>
+
+            {!allowFullBookmarkCheck && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/50 dark:text-amber-200">
+                この端末（{pcName.trim() || 'MainPC'}）では全BMチェックが無効です。実行する場合は設定画面の「基本設定」から許可してください。
+              </div>
+            )}
+
+            {isFolderPickerOpen && (
+              <div className="space-y-2 rounded-xl border border-[#00C7BE]/20 bg-white/80 p-2.5 dark:border-[#63E6E2]/20 dark:bg-[#101C1C]/80">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-semibold text-[#18302E] dark:text-[#D5F5F3]">
+                    対象フォルダ（{includedBookmarkCount} / {totalBookmarkCount}件）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onChangeExcludedFolderIds([])}
+                      className="rounded px-1.5 py-0.5 text-[10px] font-medium text-[#008F88] hover:bg-[#00C7BE]/10 dark:text-[#63E6E2]"
+                    >
+                      すべて含める
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onChangeExcludedFolderIds(
+                          tree.filter((n) => !n.url).map((n) => n.id),
+                        )
+                      }
+                      className="rounded px-1.5 py-0.5 text-[10px] font-medium text-slate-500 hover:bg-slate-200/60 dark:text-slate-400 dark:hover:bg-slate-800"
+                    >
+                      すべて外す
+                    </button>
+                  </div>
+                </div>
+
+                <div className="tabby-scroll max-h-56 space-y-0.5 overflow-y-auto pr-1">
+                  {(() => {
+                    const renderFolderNodes = (nodes: BookmarkNodeDTO[], depth: number) =>
+                      nodes
+                        .filter((n) => !n.url)
+                        .map((folder) => {
+                          const childFolders = (folder.children ?? []).filter((c) => !c.url);
+                          const hasChildren = childFolders.length > 0;
+                          const isExpanded = expandedFolderIds[folder.id] ?? depth === 0;
+                          const checked = isFolderIncluded(folder.id);
+                          const count = countBookmarksInNode(folder);
+
+                          return (
+                            <div key={folder.id}>
+                              <div
+                                className="flex items-center gap-1.5 rounded px-1 py-1 text-xs hover:bg-slate-100/80 dark:hover:bg-slate-800/60"
+                                style={{ paddingLeft: `${depth * 14 + 4}px` }}
+                              >
+                                {hasChildren ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedFolderIds((prev) => ({
+                                        ...prev,
+                                        [folder.id]: !isExpanded,
+                                      }))
+                                    }
+                                    className="rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                                  >
+                                    {isExpanded ? (
+                                      <ChevronDown className="h-3 w-3" />
+                                    ) : (
+                                      <ChevronRight className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                ) : (
+                                  <span className="w-4 shrink-0" />
+                                )}
+
+                                <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleFolderIncluded(folder.id)}
+                                    className="h-3.5 w-3.5 shrink-0 rounded accent-[#00C7BE] dark:accent-[#63E6E2]"
+                                  />
+                                  <span className="truncate text-[11px] text-[#18302E] dark:text-[#D5F5F3]">
+                                    {folder.title || '(無題フォルダ)'}
+                                  </span>
+                                  <span className="shrink-0 text-[10px] text-slate-400">
+                                    ({count})
+                                  </span>
+                                </label>
+                              </div>
+                              {hasChildren && isExpanded && renderFolderNodes(childFolders, depth + 1)}
+                            </div>
+                          );
+                        });
+                    return renderFolderNodes(tree, 0);
+                  })()}
+                </div>
+              </div>
+            )}
 
             {/* 異常URL一覧 */}
             <div className="space-y-2">

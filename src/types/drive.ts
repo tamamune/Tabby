@@ -26,6 +26,8 @@ export interface ConfigImportOptions {
   includeTabAutoClose: boolean;
   includeOllama: boolean;
   includePrompts: boolean;
+  includeBasic?: boolean;
+  includeHealthCheck?: boolean;
 }
 
 /** Drive 上の世代バックアップファイル情報 */

@@ -1,15 +1,23 @@
 import {
+  DEFAULT_DUMP_ANALYSIS_PROGRESS,
   getConfig,
   getDumpProposals,
   getMetadata,
   getOllamaQueue,
   getUndoSnapshot,
+  saveDumpAnalysisProgress,
   saveDumpProposals,
   saveOllamaQueue,
   saveUndoSnapshot,
   updateBookmarkMeta,
 } from '@/services/storage';
-import type { BookmarkNodeDTO, DumpProposal, TabbyConfig, TabbyMetadata } from '@/types';
+import type {
+  BookmarkNodeDTO,
+  DumpAnalysisProgress,
+  DumpProposal,
+  TabbyConfig,
+  TabbyMetadata,
+} from '@/types';
 import {
   ensureDumpFolder,
   ensureFolder,
@@ -86,8 +94,15 @@ async function analyzeOneItem(
   config: TabbyConfig,
   metadata: TabbyMetadata,
   existingFolders: string[],
+  onProgress?: (patch: Partial<DumpAnalysisProgress>) => Promise<void>,
 ): Promise<DumpProposal> {
   const snippet = bookmark.url ? await fetchPageSnippet(bookmark.url) : '';
+  await onProgress?.({
+    phase: 'thinking',
+    snippetPreview: snippet.slice(0, 240),
+    detail: `Ollama (${config.ollama.model}) で分類・要約を生成しています...`,
+  });
+
   const folderListText = existingFolders
     .map((path) => {
       const rule = metadata.folderRules[path];
@@ -114,6 +129,12 @@ async function analyzeOneItem(
     config.ollama.model,
     systemPrompt,
     userPrompt,
+    (preview) => {
+      void onProgress?.({
+        phase: 'thinking',
+        streamText: preview.length > 1200 ? preview.slice(-1200) : preview,
+      });
+    },
   );
 
   const folderPath = (result.folderPath || '未分類').trim().replace(/^\/+|\/+$/g, '');
@@ -152,6 +173,22 @@ export async function analyzeDumpBookmarks(
     return { queued: false, analyzedCount: 0 };
   }
 
+  let progress: DumpAnalysisProgress = {
+    ...DEFAULT_DUMP_ANALYSIS_PROGRESS,
+    running: true,
+    phase: 'connecting',
+    total: targets.length,
+    currentIndex: 0,
+    model: config.ollama.model,
+    detail: 'Ollama への接続を確認しています...',
+  };
+  const pushProgress = async (patch: Partial<DumpAnalysisProgress>) => {
+    progress = { ...progress, ...patch };
+    await saveDumpAnalysisProgress(progress);
+  };
+
+  await pushProgress({});
+
   const state = await checkOllamaConnection();
   if (state.status !== 'connected' || !config.ollama.model) {
     const queue = await getOllamaQueue();
@@ -169,6 +206,11 @@ export async function analyzeDumpBookmarks(
     }
     await saveOllamaQueue(nextQueue);
     await checkOllamaConnection();
+    await pushProgress({
+      running: false,
+      phase: 'idle',
+      detail: 'Ollama 未接続のため待機キューへ追加しました。',
+    });
     return { queued: true, analyzedCount: 0 };
   }
 
@@ -181,18 +223,60 @@ export async function analyzeDumpBookmarks(
   const proposalMap = new Map(existingProposals.map((p) => [p.bookmarkId, p]));
 
   let analyzedCount = 0;
-  for (const item of targets) {
-    const proposal = await analyzeOneItem(item, config, metadata, existingFolders);
-    if (config.ollama.autoMove && !proposal.isNewFolder) {
-      await approveProposals([proposal]);
-    } else {
-      proposalMap.set(proposal.bookmarkId, proposal);
-    }
-    analyzedCount += 1;
-  }
+  try {
+    for (let i = 0; i < targets.length; i += 1) {
+      const item = targets[i];
+      await pushProgress({
+        phase: 'fetching',
+        currentIndex: i + 1,
+        currentBookmarkId: item.id,
+        currentTitle: item.title || item.url || '(無題)',
+        currentUrl: item.url ?? '',
+        detail: 'Webページのタイトル・本文を取得しています...',
+        snippetPreview: '',
+        streamText: '',
+      });
 
-  await saveDumpProposals(Array.from(proposalMap.values()));
-  return { queued: false, analyzedCount };
+      const proposal = await analyzeOneItem(
+        item,
+        config,
+        metadata,
+        existingFolders,
+        pushProgress,
+      );
+
+      await pushProgress({
+        phase: 'saving',
+        detail: config.ollama.autoMove && !proposal.isNewFolder
+          ? '分類結果を自動移動して保存しています...'
+          : '分類案を保存しています...',
+      });
+
+      if (config.ollama.autoMove && !proposal.isNewFolder) {
+        await approveProposals([proposal]);
+      } else {
+        proposalMap.set(proposal.bookmarkId, proposal);
+        await saveDumpProposals(Array.from(proposalMap.values()));
+      }
+      analyzedCount += 1;
+    }
+
+    await pushProgress({
+      running: false,
+      phase: 'done',
+      currentBookmarkId: null,
+      detail: `${analyzedCount} 件の解析が完了しました。`,
+    });
+    return { queued: false, analyzedCount };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await pushProgress({
+      running: false,
+      phase: 'error',
+      detail: errMsg,
+    });
+    throw err;
+  }
 }
 
 /**

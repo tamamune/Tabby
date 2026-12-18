@@ -59,6 +59,8 @@ export interface PromptConfig {
 export interface TabbyConfig {
   version: number;
   pcName: string;
+  favoritesFolderId: string;
+  favoritesFolderPath: string;
   theme: ThemeMode;
   tabBarStyle: TabBarStyle;
   uiPattern: UiDesignPattern;
@@ -68,6 +70,9 @@ export interface TabbyConfig {
   prompts: PromptConfig;
   unreadReminderDays: number;
   dailySummaryTime: string;
+  healthCheckExcludedFolderIds: string[];
+  healthCheckExcludedFolderPaths: string[];
+  allowFullBookmarkCheck: boolean;
   updatedAt: string;
 }
 
@@ -75,6 +80,8 @@ export interface TabbyConfig {
 export const DEFAULT_TABBY_CONFIG: TabbyConfig = {
   version: 1,
   pcName: 'MainPC',
+  favoritesFolderId: '',
+  favoritesFolderPath: '',
   theme: 'system',
   tabBarStyle: 'pill',
   uiPattern: 'liquid-mint',
@@ -104,5 +111,8 @@ export const DEFAULT_TABBY_CONFIG: TabbyConfig = {
   },
   unreadReminderDays: 14,
   dailySummaryTime: '23:00',
+  healthCheckExcludedFolderIds: [],
+  healthCheckExcludedFolderPaths: [],
+  allowFullBookmarkCheck: true,
   updatedAt: new Date(0).toISOString(),
 };

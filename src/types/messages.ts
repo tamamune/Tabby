@@ -95,7 +95,7 @@ export type TabbyMessage =
   | { type: 'DUMP_APPROVE_PROPOSALS'; proposals: DumpProposal[] }
   | { type: 'DUMP_DISCARD_PROPOSAL'; bookmarkId: string }
   | { type: 'DUMP_UNDO_LAST_MOVE' }
-  | { type: 'HEALTH_CHECK_SCOPE'; scope: 'dump' | 'all' }
+  | { type: 'HEALTH_CHECK_SCOPE'; scope: 'dump' | 'all'; excludedFolderIds?: string[] }
   | { type: 'BOOKMARKS_UPDATE_URL'; id: string; url: string }
   | { type: 'SUMMARY_GET_TODAY_HISTORY' }
   | { type: 'SUMMARY_GENERATE_TODAY' }

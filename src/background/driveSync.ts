@@ -14,7 +14,11 @@ import type {
   TabbyConfig,
   TabbyMetadata,
 } from '@/types';
-import { getRootOtherBookmarksId } from './bookmarkManager';
+import {
+  getRootOtherBookmarksId,
+  resolveFolderIdsByPaths,
+  resolveFolderPathsByIds,
+} from './bookmarkManager';
 import {
   acquireAccessToken,
   clearAccessToken,
@@ -90,9 +94,80 @@ export function mergeMetadata(local: TabbyMetadata, remote: TabbyMetadata): Tabb
   };
 }
 
+function sanitizePcName(pcName: string): string {
+  const cleaned = pcName.trim().replace(/[\\/:*?"<>|]/g, '_');
+  return cleaned || 'MainPC';
+}
+
+async function enrichConfigWithFolderPaths(config: TabbyConfig): Promise<TabbyConfig> {
+  const idsToResolve: string[] = [];
+  if (config.favoritesFolderId) {
+    idsToResolve.push(config.favoritesFolderId);
+  }
+  for (const id of config.healthCheckExcludedFolderIds) {
+    if (id) idsToResolve.push(id);
+  }
+
+  const pathMap = await resolveFolderPathsByIds(idsToResolve);
+  const favoritesFolderPath = config.favoritesFolderId
+    ? (pathMap[config.favoritesFolderId] ?? config.favoritesFolderPath ?? '')
+    : '';
+  const healthCheckExcludedFolderPaths = config.healthCheckExcludedFolderIds
+    .map((id) => pathMap[id])
+    .filter((p): p is string => Boolean(p));
+
+  return {
+    ...config,
+    favoritesFolderPath,
+    healthCheckExcludedFolderPaths:
+      healthCheckExcludedFolderPaths.length > 0
+        ? healthCheckExcludedFolderPaths
+        : config.healthCheckExcludedFolderPaths,
+  };
+}
+
+async function reconcileConfigFolderIds(config: TabbyConfig): Promise<TabbyConfig> {
+  const pathsToResolve: string[] = [];
+  if (config.favoritesFolderPath) {
+    pathsToResolve.push(config.favoritesFolderPath);
+  }
+  for (const p of config.healthCheckExcludedFolderPaths) {
+    if (p) pathsToResolve.push(p);
+  }
+
+  const existingIds = await resolveFolderPathsByIds([
+    ...(config.favoritesFolderId ? [config.favoritesFolderId] : []),
+    ...config.healthCheckExcludedFolderIds,
+  ]);
+  const pathToId = await resolveFolderIdsByPaths(pathsToResolve);
+
+  const favoritesFolderId =
+    config.favoritesFolderId && existingIds[config.favoritesFolderId]
+      ? config.favoritesFolderId
+      : config.favoritesFolderPath
+        ? (pathToId[config.favoritesFolderPath] ?? '')
+        : '';
+
+  const resolvedExcludedIds = new Set<string>();
+  for (const id of config.healthCheckExcludedFolderIds) {
+    if (existingIds[id]) resolvedExcludedIds.add(id);
+  }
+  for (const path of config.healthCheckExcludedFolderPaths) {
+    const resolvedId = pathToId[path];
+    if (resolvedId) resolvedExcludedIds.add(resolvedId);
+  }
+
+  return {
+    ...config,
+    favoritesFolderId,
+    healthCheckExcludedFolderIds: Array.from(resolvedExcludedIds),
+  };
+}
+
 async function uploadCurrentConfig(token: string, configsId: string): Promise<void> {
-  const config = await getConfig();
-  const fileName = `config_${config.pcName || 'MainPC'}.json`;
+  const raw = await getConfig();
+  const config = await enrichConfigWithFolderPaths(raw);
+  const fileName = `config_${sanitizePcName(config.pcName)}.json`;
   const existing = await findFile(
     token,
     `'${configsId}' in parents and name = '${fileName.replace(/'/g, "\\'")}' and trashed = false`,
@@ -249,18 +324,39 @@ export async function importRemoteConfig(
 
   let next: TabbyConfig;
   if (options.fullRestore) {
-    next = mergeConfig(remote);
+    next = await reconcileConfigFolderIds(mergeConfig(remote));
   } else {
-    next = mergeConfig({
+    const merged = mergeConfig({
       ...current,
       ...(options.includeTheme && remote.theme ? { theme: remote.theme } : {}),
+      ...(options.includeTheme && remote.tabBarStyle ? { tabBarStyle: remote.tabBarStyle } : {}),
+      ...(options.includeTheme && remote.uiPattern ? { uiPattern: remote.uiPattern } : {}),
       ...(options.includeNotch && remote.notch ? { notch: remote.notch } : {}),
       ...(options.includeTabAutoClose && remote.tabAutoClose
         ? { tabAutoClose: remote.tabAutoClose }
         : {}),
       ...(options.includeOllama && remote.ollama ? { ollama: remote.ollama } : {}),
       ...(options.includePrompts && remote.prompts ? { prompts: remote.prompts } : {}),
+      ...(options.includeBasic
+        ? {
+            favoritesFolderId: remote.favoritesFolderId ?? current.favoritesFolderId,
+            favoritesFolderPath: remote.favoritesFolderPath ?? current.favoritesFolderPath,
+            unreadReminderDays: remote.unreadReminderDays ?? current.unreadReminderDays,
+            dailySummaryTime: remote.dailySummaryTime ?? current.dailySummaryTime,
+          }
+        : {}),
+      ...(options.includeHealthCheck
+        ? {
+            allowFullBookmarkCheck:
+              remote.allowFullBookmarkCheck ?? current.allowFullBookmarkCheck,
+            healthCheckExcludedFolderIds:
+              remote.healthCheckExcludedFolderIds ?? current.healthCheckExcludedFolderIds,
+            healthCheckExcludedFolderPaths:
+              remote.healthCheckExcludedFolderPaths ?? current.healthCheckExcludedFolderPaths,
+          }
+        : {}),
     });
+    next = await reconcileConfigFolderIds(merged);
   }
 
   suppressSyncUntil = Date.now() + 2000;

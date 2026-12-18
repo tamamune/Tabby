@@ -100,6 +100,15 @@ export const AppShell: React.FC<AppShellProps> = ({
                 },
               }));
             }}
+            onToggleAutoCloseEnabled={async () => {
+              await updateConfig((prev) => ({
+                ...prev,
+                tabAutoClose: {
+                  ...prev.tabAutoClose,
+                  enabled: !prev.tabAutoClose.enabled,
+                },
+              }));
+            }}
             onFocusTab={tabs.focusTab}
             onCloseTab={tabs.closeTab}
             onSendToDump={tabs.sendUrlToDump}
@@ -118,6 +127,13 @@ export const AppShell: React.FC<AppShellProps> = ({
             ollamaState={dump.ollamaState}
             proposals={dump.proposals}
             undoSnapshot={dump.undoSnapshot}
+            analysisProgress={dump.analysisProgress}
+            pcName={config.pcName}
+            allowFullBookmarkCheck={config.allowFullBookmarkCheck}
+            excludedFolderIds={config.healthCheckExcludedFolderIds}
+            onChangeExcludedFolderIds={(ids) =>
+              void updateConfig({ healthCheckExcludedFolderIds: ids })
+            }
             onAnalyzeAll={dump.analyzeAll}
             onAnalyzeOne={dump.analyzeOne}
             onApproveProposals={dump.approveProposals}
@@ -161,6 +177,7 @@ export const AppShell: React.FC<AppShellProps> = ({
         {isSettingsOpen ? (
           <SettingsView
             config={config}
+            bookmarkTree={bookmarks.tree}
             driveState={drive.state}
             ollamaState={dump.ollamaState}
             onChangeTheme={setTheme}
